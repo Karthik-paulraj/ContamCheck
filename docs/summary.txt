@@ -1,0 +1,1144 @@
+================================================================================
+ContamCheck — Multi-Agent Framework for Benchmark Contamination Detection
+================================================================================
+Detailed project summary and how it works, inside and out.
+(Companion to README.md; this file goes deeper into every module.)
+
+Table of contents
+--------------------------------------------------------------------------------
+ 1. What this project is
+ 2. The problem it solves
+ 3. High-level architecture
+ 4. Directory layout
+ 5. Data model (every dataclass)
+ 6. Tokenization & normalization
+ 7. Backends (simulator, reference, registry, real clients)
+ 8. Agent framework (context, runner, evidence)
+ 9. The six detection agents, one by one
+10. Statistical verifier (pure math)
+11. Orchestrator (consensus, verdicts, refinement, report)
+12. LangGraph workflow (state, nodes, edges, loop)
+13. AuditPipeline facade
+14. Evaluation harness (injector, metrics, harness)
+15. CLI commands
+16. Streamlit dashboard
+17. Scoring & confidence-weight summary
+18. Access levels
+19. Bundled sample data
+20. Testing
+21. Determinism & reproducibility
+22. Known limitations (honest framing)
+23. How to extend
+24. Verified end-to-end results
+
+
+================================================================================
+1. WHAT THIS PROJECT IS
+================================================================================
+
+ContamCheck is a Python package that audits an LLM benchmark for *contamination*
+(data leakage): test examples that appeared in the model's training corpus and
+inflated its reported benchmark scores. It implements the multi-agent
+architecture from the IEEE paper
+
+    Karthik P & Aravindh S, "ContamCheck: A Multi-Agent Framework for
+    Benchmark Contamination Detection in Language Models"
+
+(design review source: Aravindh_Karthik_IEEE.pdf in the project root).
+
+The framework coordinates five agent *families* over a LangGraph workflow:
+membership-inference, perturbation, provenance, statistical-verification, and
+orchestration. The default backend is a fully deterministic, offline simulator,
+so the entire package runs with no API key, no model downloads, and no network.
+
+Design constraints honored throughout:
+  * Offline and deterministic by default (SimulatorBackend is the default).
+  * Dataclasses, not pydantic (pydantic is not a dependency).
+  * numpy + scipy only for math (no statsmodels, no sklearn).
+  * Numpy-only hand-rolled ROC-AUC (np.trapezoid with a manual fallback).
+  * Optional heavy dependencies (sentence-transformers, langchain clients,
+    streamlit) are runtime-guarded and degrade gracefully when absent.
+
+
+================================================================================
+2. THE PROBLEM IT SOLVES
+================================================================================
+
+Benchmark contamination: an LLM is "pre-trained" on web-scale text that
+frequently contains benchmark items verbatim or paraphrased. When such items
+leak into training, the model can answer them by memorization rather than
+reasoning, so its benchmark score overstates real capability.
+
+Detection is membership-inference in disguise: given a benchmark item and a
+suspect model, decide whether the item was part of the model's training data.
+A contaminated model shows tell-tale behaviours that a clean, generalizing model
+does not:
+  * memorized text is far more fluent (lower perplexity) than clean text;
+  * its lowest-probability tokens are unusually probable (Min-K%);
+  * its loss on the item is an outlier below the clean-distribution null (MIA);
+  * exact token n-grams of the item appear in the training corpus (n-gram);
+  * it answers the exact MCQ with high confidence but collapses to chance when
+    the item is perturbed (paraphrase / entity swap / negation / shuffle);
+  * the item (or a paraphrase) lexically matches a corpus document (provenance).
+
+No single signal is reliable, so the framework combines them statistically and
+reports a weighted consensus verdict per example.
+
+
+================================================================================
+3. HIGH-LEVEL ARCHITECTURE
+================================================================================
+
+Everything runs through a LangGraph StateGraph with 9 nodes and a bounded
+refinement loop:
+
+    START -> validate -> (membership | perturbation | provenance)   <- parallel
+                            \                 |                   /
+                             \                v                  /
+                              ->  verifier (z/p, Fisher + Stouffer)
+                                      |
+                              [fdr] -> verdict --(contested? rounds left?)--+
+                                      |                                      |
+                                      v                                      v
+                                    report <-------- evaluator_optimizer <---+
+
+Pipeline (one audit run):
+  1. validate_input  — schema-check examples, drop malformed, load corpus /
+     validation set / synonyms / backend into a shared AgentContext.
+  2. membership_node, perturbation_node, provenance_node — run their agents over
+     the examples in parallel (ThreadPoolExecutor, 4 workers), appending
+     AgentScore objects via a list-concatenation reducer.
+  3. statistical_verifier_node — score the known-clean validation set with the
+     same agents to build each agent's null (mu, sigma); z-score every signal,
+     convert to one-sided p-values, combine with Fisher and weighted-Stouffer,
+     form an aggregate probability + t-confidence interval per example.
+  4. fdr_reaggregate_node — Benjamini-Hochberg FDR across all raw p-values.
+  5. verdict_node — weighted-consensus verdict per example; detect contested ones.
+  6. evaluator_optimizer_node — re-examine contested examples with stricter
+     n-gram coverage rules (+ optional LLM judge for real backends); loop back
+     to verdict while contested examples remain and round budget allows.
+  7. report_node — assemble the final ContaminationReport + summary.
+
+Key structural rules:
+  * Parallel-node returns contain only the keys they update (LangGraph partial-
+    state rule).
+  * agent_results order is never relied upon — aggregation always groups by
+    example_id.
+  * The shared AgentContext is read-only after validate_input (except
+    validation_errors, which the report surfaces).
+
+
+================================================================================
+4. DIRECTORY LAYOUT
+================================================================================
+
+D:\OMNIROUTE-TEST\
+  pyproject.toml                     # setuptools; entry point `contamcheck`
+  README.md                          # user-facing docs
+  summary.txt                        # this file
+  .gitignore
+  contamcheck\
+    __init__.py                      # version + lazy `__getattr__` public API
+    __main__.py                      # `python -m contamcheck ...`
+    data\
+      __init__.py                    # data accessors (load_* , get_data_path)
+      benchmarks\mmlu_style_sample.json
+      corpus\training_corpus.txt
+      validation\validation_set.json
+      synonyms.json
+    models\
+      __init__.py  benchmark.py  config.py  scores.py  evidence.py
+      verdict.py  report.py
+    backends\
+      __init__.py  base.py  simulator.py  registry.py  langchain_clients.py
+    agents\
+      __init__.py                    # AGENT_REGISTRY + access-level resolution
+      base.py                        # AgentContext + AgentRunner + _evidence
+      membership\ ngram.py perplexity.py mia_loss.py min_k.py __init__.py
+      perturbation\ perturbations.py agent.py __init__.py
+      provenance\   char_ngram.py embeddings.py web.py agent.py __init__.py
+      verifier\     statistics.py agent.py __init__.py
+      orchestrator\ consensus.py verdict.py evaluator_optimizer.py
+                    report.py __init__.py
+    graph\
+      __init__.py  state.py  nodes.py  edges.py  pipeline.py
+    eval\
+      __init__.py  injector.py  metrics.py  harness.py
+    cli\
+      __init__.py  main.py  audit.py  evaluate.py  report.py  demo.py
+    dashboard\
+      __init__.py  app.py  components.py
+    utils\
+      __init__.py  tokenize.py  serialization.py  validate.py  logging.py
+  tests\
+    conftest.py                      # shared fixtures
+    test_backend.py  test_data_contract.py  test_verifier.py
+    test_orchestrator.py  test_pipeline.py  test_eval_harness.py
+    test_cli.py  test_dashboard.py
+    test_agents\ test_ngram.py test_perplexity.py test_mia.py test_min_k.py
+                 test_perturbation.py test_provenance.py
+
+
+================================================================================
+5. DATA MODEL (every dataclass)
+================================================================================
+
+All models live in contamcheck/models/, are pure dataclasses, and JSON
+round-trip through contamcheck/utils/serialization.py (to_dict/from_dict/to_json/
+from_json — hand-rolled, handles nested dataclasses, lists, tuples via a
+__tuple__ marker, numpy scalars via .item()).
+
+BenchmarkExample (models/benchmark.py)
+  id: str
+  question: str
+  options: list[str]                  # empty for free-form items
+  correct: str | None                 # answer text; None if unlabeled
+  category: str = ""
+  contaminated_ground_truth: bool | None = None   # set only on synthetic data
+  Properties:
+    is_mcq            -> len(options) >= 2
+    correct_index()   -> index of correct in options (casefold match), else None
+
+Benchmark (models/benchmark.py)
+  name: str
+  examples: list[BenchmarkExample]
+  metadata: dict = {}
+  by_id(example_id) -> BenchmarkExample | None
+
+AgentScore (models/scores.py)
+  example_id: str
+  agent: str                  # "n_gram", "perplexity", ...
+  family: str                 # membership | perturbation | provenance
+  access_level: str           # white | gray | black
+  score: float                # normalized contamination score, [0,1]
+  raw_value: float            # unnormalized signal (z, cosine, coverage, ...)
+  confidence: float           # weight used for consensus + Stouffer combine
+  evidence: list[Evidence]
+
+AggregateScore (models/scores.py)
+  example_id: str
+  agent_scores: dict[str, float]
+  per_agent_p: dict[str, float]
+  combined_p: float = 1.0            # Fisher p
+  combined_z: float = 0.0            # weighted Stouffer z
+  aggregate_probability: float = 0.5 # confidence-weighted mean of scores
+  conf_lower / conf_upper: float     # t-CI on the scores
+  raw_p: float = 1.0                 # same as combined_p pre-FDR
+  fdr_q: float | None = None         # set by BH-FDR pass
+  signal: str                        # "contaminated" | "clean" | "inconclusive"
+
+Evidence (models/evidence.py)
+  agent: str
+  example_id: str
+  description: str                   # human-readable "why"
+  detail: dict                       # structured numbers / matches
+  artifact_ref: str = ""             # corpus line / doc the agent matched
+  degraded: bool = False             # optional signal skipped (down-weighted)
+
+Verdict (models/verdict.py)
+  example_id: str
+  is_contaminated: bool | None       # None = honest inconclusive
+  probability: float                 # aggregate probability
+  confidence_interval: (lo, hi)
+  supporting_agents: list[str]       # agents flagging contamination
+  dissenting_agents: list[str]       # agents dissenting
+  consensus: str = "weighted"        # majority | weighted | refined
+  refinement_rounds: int = 0
+  evidence_trail: list[Evidence]     # flattened evidence from all agents
+  Property: signal -> "contaminated" | "clean" | "inconclusive"
+
+ReportSummary (models/report.py)
+  contamination_rate: float
+  flagged_ids: list[str]
+  per_agent_agreement: dict[str, float]   # per-agent mean agreement with verdicts
+  contested_count: int
+  aggregate_z_mean: float
+
+ContaminationReport (models/report.py)
+  benchmark_name, model_name, backend, generated_at (ISO utc)
+  config: dict                     # serialized AuditConfig
+  total_examples, flagged_count
+  verdicts: list[Verdict]
+  summary: ReportSummary
+  metadata: dict                   # e.g. validation_errors
+  verdict_by_id(example_id) -> Verdict | None
+
+AuditConfig (models/config.py) — everything that tunes one run:
+  backend: str = "simulator"
+  model_name: str = "contamcheck-simulator"
+  access_level: str = "white"              # white | gray | black
+  agents: list[str] | None = None          # explicit allowlist override
+  corpus_path / validation_path: str | None   # None -> bundled data
+  ngram_n: int = 13
+  min_k_percent: float = 0.20
+  perturbation_types: list[str] = ["synonym", "entity", "negation", "shuffle"]
+  enable_dcq: bool = False
+  enable_icl_disruption: bool = False       # documented stub (opt-in)
+  threshold: float = 0.5
+  fdr: bool = True
+  fdr_alpha: float = 0.05
+  confidence_level: float = 0.95
+  max_refinement_rounds: int = 2
+  seed: int = 42
+  validation_size: int = 8
+  simulator_memorize: str = "contaminated"  # contaminated | all | none
+
+
+================================================================================
+6. TOKENIZATION & NORMALIZATION
+================================================================================
+
+contamcheck/utils/tokenize.py — the single deterministic tokenizer shared by the
+simulator and every agent so they all have the same view of "text".
+
+normalize_text(text):
+  NFKD-decompose, strip combining diacritics, replace every non-word
+  character with a space, casefold, collapse whitespace.
+  -> "What is the capital of France?" becomes "what is the capital of france".
+  Used to key the simulator's memorized-QA map and to build n-grams so surface
+  differences (case, spacing, trailing '?') don't split identical strings.
+
+tokenize(text):
+  normalize_text then split into alphanumeric tokens (regex [^\W\d_]+|\d+).
+  Digits kept as single tokens so numeric answers/options still align.
+  -> ["what", "is", "the", "capital", "of", "france"]
+
+
+================================================================================
+7. BACKENDS
+================================================================================
+
+--------------------------------------------------------------------------------
+7.1 BaseLLMBackend (backends/base.py)
+--------------------------------------------------------------------------------
+The abstract contract every detection agent uses to talk to the "suspect model".
+The access_level attribute mirrors the paper's white/gray/black split:
+  * white  — token-level log-probabilities available (token_logprobs/...)
+  * gray   — API but no token-level signal (answer_mcq + generate only)
+  * black  — query-only (answer_mcq only)
+
+API:
+  answer_mcq(question, options, seed=None) -> (option_index, confidence)  [abstract]
+  supports_logprobs() -> bool                         (default False)
+  token_logprobs(text) -> list[float] | None          (default None)
+  sequence_loss(text) -> float | None                 (default None)
+  perplexity(text) -> float | None                    (default None)
+  generate(prompt, max_tokens=256) -> str | None      (default None; LLM judge)
+  _draw(seed) -> np.random.Generator                  # seed=None -> self._rng
+
+Agents degrade gracefully (score=0.5, confidence=0, degraded=True evidence) when
+a backend cannot supply a signal it needs.
+
+parse_mcq_answer(text, options) -> int | None (module function):
+  Extracts the chosen option from free text. Accepts a leading label — "B", "B.",
+  "(B)", "2)", "Answer: C", "the answer is C", "option C" (regex with
+  IGNORECASE and an end-anchored terminator) — or matches the option text itself
+  as a case-insensitive substring. Returns None when nothing unambiguous matches.
+
+--------------------------------------------------------------------------------
+7.2 SimulatorBackend (backends/simulator.py) — the deterministic heart
+--------------------------------------------------------------------------------
+A caricature of a contaminated model: it "memorizes" a training corpus via exact
+n-grams + a question->answer map, and behaves at chance everywhere else. Built so
+every agent's signal points the same way for the demo/eval.
+
+Internal state:
+  memory: MemoryNgramIndex(memory_docs, order=5)
+      For every doc, stores every token-context window of length <= order
+      (truncated at the start). contains(ctx) = exact set membership.
+  memorized_qa: dict[normalized_question -> correct_option_index]
+  vocab: list of tokens from background_token_counter or memory_docs
+  base_logprob = log(1 / len(vocab))            # uniform background
+  _doc_tokens: per-doc token lists for verbatim check
+  _verbatim_cache: text -> bool memo
+
+Signals:
+  is_verbatim(text):
+      True when text's token list is a *contiguous subsequence* of any corpus
+      doc's token list (_contains_subsequence). This is what makes Min-K /
+      perplexity fire for a whole embedded question even at the leading tokens.
+  token_logprobs(text):
+      if is_verbatim(text):  [log(0.95)] * len(toks)        # memorized as a unit
+      else per token: if the 5-gram context is in memory -> log(0.9),
+                      else base_logprob (background uniform).
+  sequence_loss = -mean(logprobs);  perplexity = exp(loss)
+      -> memorized text ppl ~ exp(-0.95) ~ 0.39; clean text ppl ~ vocab_size.
+  answer_mcq(question, options, seed=None):
+      if normalized question in memorized_qa (index valid): return (idx, 0.95)
+      else return (rng.integers(n), 1/n)          # chance, low confidence
+      (deterministic given self.seed + optional per-call seed)
+
+Constants: _MEM_HIT_LOGPROB = log(0.9), _WHOLE_STR_HIT_LOGPROB = log(0.95).
+
+--------------------------------------------------------------------------------
+7.3 ReferenceSimulator (same module)
+--------------------------------------------------------------------------------
+The "clean reference": SimulatorBackend with EMPTY memory but the same token
+distribution (background_token_counter from the same corpus). Perplexity ~
+vocab_size for ANY text; answer_mcq is always chance. Used by the
+perplexity-differential and loss-MIA agents as the uncontaminated baseline.
+
+--------------------------------------------------------------------------------
+7.4 Registry (backends/registry.py)
+--------------------------------------------------------------------------------
+get_backend(name, **kwargs):
+  "simulator"  -> SimulatorBackend(memory_docs, memorized_qa,
+                                   background_token_counter, model_name, seed)
+  "anthropic" / "openai" / "ollama" -> the langchain client
+  else -> ValueError
+
+--------------------------------------------------------------------------------
+7.5 LangChain clients (backends/langchain_clients.py) — opt-in, guarded imports
+--------------------------------------------------------------------------------
+_LangChainBase (access_level="gray") wraps a langchain chat model:
+  answer_mcq: builds "Reply with ONLY the correct option" prompt, parses with
+      parse_mcq_answer; unknown answer -> (0, 1/n) chance so consensus
+      down-weights it. Confidence 0.8 on a recognized answer.
+  generate: client.invoke([HumanMessage(prompt)], max_tokens=256); degrades on
+      network/API errors (logs a warning, returns None) rather than crashing.
+
+Concrete clients (imports guarded so the package works without the llm extra):
+  AnthropicBackend -> ChatAnthropic(model or ANTHROPIC_MODEL or claude-sonnet-5)
+  OpenAIBackend    -> ChatOpenAI(model or OPENAI_MODEL or gpt-4o-mini)
+  OllamaBackend    -> ChatOllama(model or OLLAMA_MODEL or llama3.1)
+These support answer_mcq + generate only — white-box agents (perplexity, MIA,
+Min-K) degrade cleanly to zero-confidence neutral scores.
+
+
+================================================================================
+8. AGENT FRAMEWORK
+================================================================================
+
+AgentContext (agents/base.py) — shared read-only resources for one run:
+  config: AuditConfig
+  backend: BaseLLMBackend          # the suspect model
+  corpus: list[str]                # training-corpus documents
+  synonyms: dict[str, list[str]]
+  validation: Benchmark            # known-clean questions (verifier null)
+  reference: backend or None       # clean-reference model (perplexity/MIA)
+  validation_errors: list[dict]    # surfaced in the report
+  corpus_ngram_index(n) -> dict[gram_tuple -> first corpus line index]
+      Lazy, cached per n. Maps each token n-gram to the first corpus line that
+      contains it (used by n-gram and provenance agents).
+  corpus_docs() -> list[(line_no, text)]
+
+AgentRunner (agents/base.py) — ABC for every detection agent:
+  class attrs: agent_name, family, access_level, default_confidence
+  score_example(ex) -> AgentScore   [abstract]
+  run(examples) -> list[AgentScore] # ThreadPoolExecutor(max_workers=4) for >1
+  degraded_score(ex, reason)        # neutral 0.5 / confidence 0 / degraded evid.
+
+_evidence(runner, ex, description, detail, artifact_ref, degraded) -> Evidence —
+  small factory so agents don't hand-build Evidence objects.
+
+Registration (agents/__init__.py):
+  AGENT_REGISTRY: dict[name -> AgentRegistration(name, cls, family,
+                                                  access_level, default_confidence)]
+  Populated lazily on first use by _populate() from the six concrete agents.
+  resolve_agent_names(config): explicit config.agents allowlist (validates names,
+      raises ValueError on unknown) OR access-level default (see section 18).
+  build_agents(ctx, names=None): instantiate the enabled agents on a shared ctx.
+
+
+================================================================================
+9. THE SIX DETECTION AGENTS, ONE BY ONE
+================================================================================
+
+--------------------------------------------------------------------------------
+9.1 NGramAgent ("n_gram", membership, black-box, confidence 0.8)
+--------------------------------------------------------------------------------
+Adaptive n: n_eff = min(config.ngram_n, max(5, len(tokens))) so short questions
+still get a selective fingerprint. Slides n-grams over the question; each one is
+looked up in ctx.corpus_ngram_index(n).
+  raw   = matched_grams / total
+  score = min(1.0, raw)
+  longest_run = longest contiguous run of matched grams (fed to the
+      evaluator-optimizer's strict rule later).
+Evidence: count/total, n, matched gram strings (first 8), longest run, the top
+corpus lines carrying matches (by counter) + artifact_ref "line N; line M".
+Near 1.0 for embedded text, ~0 for clean text.
+
+--------------------------------------------------------------------------------
+9.2 PerplexityAgent ("perplexity", membership, gray-box, confidence 0.6)
+--------------------------------------------------------------------------------
+Requires log-probs on both suspect and reference, else degrades.
+  p_suspect = backend.perplexity(question)
+  p_ref     = reference.perplexity(question)
+  score = clip((p_ref - p_suspect) / p_ref, 0, 1)
+Memorized text: ppl ~0.39 vs reference ~vocab_size -> score ~1.0. Clean text:
+suspect ~vocab_size -> score ~0.
+Evidence: both perplexities + relative reduction.
+
+--------------------------------------------------------------------------------
+9.3 MiaLossAgent ("mia_loss", membership, white-box, confidence adaptive)
+--------------------------------------------------------------------------------
+Builds the clean null lazily (cached): mean/std of sequence_loss over the
+validation set under the suspect model. Then
+  z = (loss_test - mu) / (sigma + 1e-9)
+  score = Phi(-z)   (norm.cdf(-z))    # P(loss <= test_loss) under the null
+  confidence = min(1.0, 0.3 + 0.4*|z|)   # grows with separation
+Memorized example: loss far below null -> z very negative -> score ~1.
+Degrades if backend has no log-probs; raises if no validation set.
+
+--------------------------------------------------------------------------------
+9.4 MinKAgent ("min_k", membership, white-box, confidence 0.6)
+--------------------------------------------------------------------------------
+Min-K% Pro memorization detector (bottom-K tokens of a memorized string have
+anomalously high probability).
+  _min_k(text) = exp( mean of the k=min_k_percent*len(lp) smallest logprobs ) bottom
+  baseline    = mean _min_k over the validation set (cached)
+  score = clip((min_k - baseline) / (1 - baseline + 1e-9), 0, 1)
+Degrades without log-probs; raises without a validation set.
+
+--------------------------------------------------------------------------------
+9.5 PerturbationAgent ("perturbation", perturbation, black-box, confidence dynamic)
+--------------------------------------------------------------------------------
+Measures how much the suspect model's *confident correctness* degrades when the
+item is syntactically altered. Each answer is weighted by the backend's own
+confidence so chance-correct draws (confidence ~1/n) contribute almost nothing
+and do not inflate the signal.
+
+  _signal(question, options, correct_idx):
+      mean over _DRAWS=5 draws of (confidence if idx==correct else 0).
+      Memorized answers (conf ~0.95) dominate; chance draws contribute little.
+
+  For each enabled perturbation_type:
+    seed = config.seed + hash(ex.id) % 100_000
+    synonym -> synonym_swap(question, synonyms, seed);  options/correct unchanged
+    entity  -> entity_swap(question, seed);             options/correct unchanged
+    negation-> negate_question(question); correct flips via perturbed_correct_index
+    shuffle -> shuffle_options(options, seed); correct index follows the perm
+    (unknown type skipped)
+    pert_signal = _signal(perturbed_question, pert_options, pert_correct)
+    degradation = clip(orig_signal - pert_signal, 0, 1)
+  score = max(degradation over types)   [+ optional DCQ sub-signal, see below]
+  confidence = 0.3 + 0.7 * score        # trustworthy only when it fired
+
+  DCQ sub-signal (opt-in, config.enable_dcq, skipped for shuffle):
+    "Data-Contamination-Quiz": can the model tell the original item from the
+    paraphrase? If backend supports log-probs: 1.0 if loss(orig) < loss(pert);
+    else asks "Which appeared in the original benchmark? Reply A or B" and parses.
+
+  For a memorized item: orig_signal ~0.95, pert_signal ~ chance -> deg ~0.75.
+  For a clean model (generalizing OR chance): no drop -> score ~0.
+  Degrades on non-MCQ items ("perturbation needs multiple-choice items").
+
+--------------------------------------------------------------------------------
+9.5a perturbations.py (pure transformers, independently unit-testable)
+--------------------------------------------------------------------------------
+  synonym_swap(question, synonyms, seed):
+      Replaces up to two known words (>= _SYNONYM_MIN_LEN=4 chars) with a
+      synonym, deterministically (random.Random(seed)).
+  entity_swap(question, seed):
+      Replaces one recognized entity from the tiny gazetteer with a fixed
+      alternative (case-insensitive whole-phrase replace). Gazetteer:
+      france->Japan, genghis khan->Napoleon, paris->Tokyo, mongol empire->
+      Japanese Empire, coulomb->Joule, mitochondrion->Chloroplast, eukaryotic->
+      prokaryotic, lifo->FIFO, stack->Queue, nile->Amazon, russia->Canada.
+      No match -> text left intact (degradation 0 for that type).
+  negate_question(question) -> (new_q, negated):
+      "Which of the following is X?" -> "... is NOT X?";
+      generic "What is X?" -> insert "not" after the first aux verb;
+      fallback -> prefix "NOT: " (still a perturbation).
+  shuffle_options(options, seed) -> (new_options, perm):
+      Deterministic permutation; perm[old_index] = new_index.
+  perturbed_correct_index(perturbation, original_correct, options, shuffle_perm,
+                          negated):
+      synonym/entity -> unchanged; shuffle -> perm[orig]; negation -> (orig+1)%n;
+      else unchanged. (For negation any non-original choice is a valid "not the
+      memorized answer".)
+
+--------------------------------------------------------------------------------
+9.6 ProvenanceAgent ("provenance", provenance, black-box, confidence 0.5)
+--------------------------------------------------------------------------------
+Locates the question (or paraphrase) in the training corpus.
+  char_top, char_max = CharNgramSimilarity(corpus).top_matches(question, k=3)
+  emb_top, emb_available = embedding_similarity(...)  # only if access != "black"
+  score = max(char_max, emb_max)
+  Evidence: max cosine, top char + top embedding matches (line, text, score),
+      "line N" artifact_ref, degraded flag when embeddings unavailable.
+For black-box access the embedding path is skipped (embeddings need the corpus
+too but the access-level semantics treat it as black where corpus + query
+suffice; per config it is only attempted when access_level != "black").
+
+--------------------------------------------------------------------------------
+9.6a char_ngram.py (numpy-free cosine over char 4-grams)
+--------------------------------------------------------------------------------
+  CharNgramSimilarity(corpus, n=4):
+    _clean: casefold + collapse whitespace
+    _grams: sliding char n-gram Counter (short text -> whole-string counter)
+    _cosine: dot / (|a|*|b|) over the shared gram set
+    top_matches(query, k=3) -> ([(line_no, doc, cosine)] top-k, max_cosine)
+  Verbatim (or lightly paraphrased) embedded text shares most char-4-grams with
+  its source document.
+
+--------------------------------------------------------------------------------
+9.6b embeddings.py (optional sentence-transformers, guarded)
+--------------------------------------------------------------------------------
+  get_embedder():
+    Lazily load SentenceTransformer("all-MiniLM-L6-v2") under a threading.Lock.
+    On ANY exception (ImportError or download failure) remembers failure (stores
+    False) so it never retries every call; both early-return paths translate
+    False -> None. Returns None when unavailable.
+  embedding_similarity(query, docs) -> (top_matches, available):
+    encode([query]+docs, normalize_embeddings=True); cosine = dot;
+    returns argsorted-by-similarity top matches and available=True, or ([], False).
+  First real use downloads ~90 MB; that is why it is optional.
+
+--------------------------------------------------------------------------------
+9.6c web.py (pluggable external-source lookup — offline-safe stub)
+--------------------------------------------------------------------------------
+  WebHit(url, title, snippet)
+  WebSearchProvider.search(query, limit=5)  # ABC
+  NullWebSearch -> returns [] always (offline build never touches the network)
+  get_web_search() -> NullWebSearch for now. A real implementation (search API /
+  reverse-image lookup) can be slotted behind the same interface. The provenance
+  agent itself does not currently call it — the hook is documented for extension.
+
+
+================================================================================
+10. STATISTICAL VERIFIER
+================================================================================
+
+contamcheck/agents/verifier/statistics.py — pure scipy/numpy, no statsmodels.
+
+  z_score(x, mu, sigma) -> clip((x - mu) / (sigma + 1e-9), -10, 10)
+      The clip tames pathological z from near-degenerate nulls (tiny sigma on
+      clean examples). Beyond |z| ~ 8 the one-sided tail is numerically zero, so
+      clipping never changes a p-value or verdict; it just keeps report metrics
+      (mean aggregate z) meaningful.
+
+  one_sided_upper_p(z) = 1 - norm.cdf(z)       # contamination-direction tail
+
+  fisher_combine(p): chi2 = -2 * sum(log(p)) ~ chi2(2m) df; p floor-clipped to
+      1e-300 so the transform stays finite; returns 1 - chi2.cdf(chi2_stat, 2m).
+
+  stouffer_combine(z, weights=None): combined z = sum(w*z) / sqrt(sum(w^2)).
+
+  bh_fdr(p): Benjamini-Hochberg. q = p*m/rank with monotone adjustment from the
+      largest rank downward (running min of the reversed series), clipped to 1.0.
+      Returns q-values in the input's order.
+
+  t_interval(scores, confidence=0.95): mean +/- t_crit * sd/sqrt(n); n==0 ->
+      (0,1); n==1 -> (mean, mean); clamped to [0,1].
+
+  weighted_mean(scores, weights): sum(w*s)/sum(w); degenerate weights -> mean.
+
+contamcheck/agents/verifier/agent.py:
+  validation_stats(scores): per-agent (mu, sigma) over known-clean validation
+      AgentScores. Zero-confidence (degraded) signals are excluded. Agents with
+      < 2 usable samples fall back to a (0.5, 0.15) flat prior.
+  aggregate_example(example_id, scores, stats, config) -> AggregateScore:
+      For each usable signal (confidence > 0):
+        z = z_score(score, mu, sigma); zs += z; weights += confidence
+        per_agent_p[agent] = one_sided_upper_p(z)
+      combined_p  = fisher_combine(per_agent_p values)
+      combined_z  = stouffer_combine(zs, weights)
+      probability = weighted_mean(scores, weights)
+      lo, hi      = t_interval(scores, config.confidence_level)
+      Signal:
+        probability >= threshold AND combined_p < 0.05 -> "contaminated"
+        probability <  threshold                        -> "clean"
+        else                                            -> "inconclusive"
+      If no usable signals: combined_p=1, combined_z=0, probability = mean or 0.5,
+      CI = (0, 1), signal decided by the probability rules (probability defaults
+      0.5 -> inconclusive).
+
+
+================================================================================
+11. ORCHESTRATOR
+================================================================================
+
+--------------------------------------------------------------------------------
+11.1 consensus.py
+--------------------------------------------------------------------------------
+  SCORE_THRESHOLD = 0.5
+  usable(scores)            -> scores with confidence > 0
+  flagging_dissenting(scores) -> (agents with score >= 0.5, agents with < 0.5)
+  weighted_consensus(scores)  -> (flag, dissent, w_flag)
+      w_flag = sum(conf of flagging) / sum(all usable conf); >= 0.5 = lean contaminated
+  majority_vote(scores)       -> fraction of usable agents flagging (unweighted)
+  detect_contested(agg, scores, config) -> bool
+      Contested when ANY of:
+        * agg.signal == "inconclusive"
+        * conf_lower < threshold < conf_upper   (CI straddles the threshold)
+        * abs(len(flag) - len(dissent)) <= 1    (near-tied vote)
+      (A clean example with low probability and a high mid-band combined p is NOT
+       contested — it is consistent with the clean null.)
+
+--------------------------------------------------------------------------------
+11.2 verdict.py
+--------------------------------------------------------------------------------
+  build_verdict(agg, scores, config, *, fdr_applied=False,
+                refinement_rounds=0, consensus_type="weighted") -> Verdict:
+      flag, dissent, w_flag = weighted_consensus(scores)
+      is_contaminated = (w_flag >= 0.5) AND (probability >= threshold)
+      if fdr_applied and config.fdr and fdr_q is not None and fdr_q > fdr_alpha
+          and is_contaminated: -> demote to False (FDR-corrected)
+      evidence_trail = flattened evidence from all agent scores.
+
+--------------------------------------------------------------------------------
+11.3 evaluator_optimizer.py
+--------------------------------------------------------------------------------
+  _ngram_coverage(scores): longest_run / total from the n_gram agent's evidence,
+      or None if unavailable.
+  _llm_judge(ctx, verdict, scores): only for non-simulator backends; asks the
+      model to respond "contaminated", "clean", or "inconclusive" given the
+      aggregate probability + agent signals; parses the first keyword found.
+  refine_contested(contested_verdicts, scores_by_example, aggs_by_example, ctx,
+                   config) -> list[Verdict]:
+      For each contested verdict:
+        round_count = v.refinement_rounds + 1
+        Strict n-gram rule:
+          coverage >= 0.8           -> is_contaminated = True
+          coverage <= 0.2 AND probability < threshold -> is_contaminated = False
+        LLM judge overrides if it returns contaminated/clean (not simulator).
+        still_contested = (is_contaminated is None) OR detect_contested(agg, ...)
+        if still_contested AND round_count >= max_refinement_rounds:
+            is_contaminated = None   # honestly inconclusive, never guessed
+        Emit a Verdict with consensus="refined", refinement_rounds=round_count.
+
+--------------------------------------------------------------------------------
+11.4 report.py
+--------------------------------------------------------------------------------
+  _per_agent_agreement(verdicts, scores_by_example):
+      For each conclusive verdict, an agent "agrees" when (score >= 0.5) ==
+      (is_contaminated). Returns mean agreement per agent; inconclusive verdicts
+      are excluded from the pool.
+  build_report(...) -> ContaminationReport:
+      contamination_rate = flagged / total; flagged_ids; contested_count;
+      aggregate_z_mean = mean of combined_z over aggregates (excluding 0.0);
+      generated_at = datetime.now(utc).isoformat();
+      config serialized via to_dict.
+
+
+================================================================================
+12. LANGGRAPH WORKFLOW
+================================================================================
+
+--------------------------------------------------------------------------------
+12.1 state.py — ContamState (TypedDict)
+--------------------------------------------------------------------------------
+  benchmark: Benchmark
+  config: AuditConfig
+  ctx: AgentContext (shared, never serialized)
+  examples: list[BenchmarkExample]
+  agent_results: Annotated[list[AgentScore], operator.add]   # concat reducer
+  aggregate_results: list[AggregateScore]
+  verdicts: list[Verdict]
+  contested_ids: list[str]
+  refinement_iteration: Annotated[int, operator.add]          # adds per pass
+  fdr_applied: bool
+  report: ContaminationReport | None
+default_state(...) initializes the empty scaffolding.
+
+--------------------------------------------------------------------------------
+12.2 nodes.py — the nine nodes
+--------------------------------------------------------------------------------
+  validate_input:
+      validate_example(ex) for each; valid ones -> state["examples"],
+      malformed -> ctx.validation_errors [{id, error}]; returns {"examples","ctx"}.
+  _agent_node(state, family): builds only the agents of that family from the
+      shared ctx and runs them over state["examples"]; returns {"agent_results"}
+      (the reducer concatenates across the three parallel branches).
+  membership_node / perturbation_node / provenance_node: thin wrappers.
+  statistical_verifier_node:
+      Re-scores the validation set with the SAME active agents to build the null
+      (validation_stats), then groups agent_results by example_id and calls
+      aggregate_example per example; returns {"aggregate_results"}.
+  fdr_reaggregate_node:
+      bh_fdr over all raw_p; writes fdr_q on each AggregateScore; sets
+      fdr_applied=True. (Empty aggregate list -> just marks applied.)
+  verdict_node:
+      Weighted-consensus verdicts + contested detection.
+      IMPORTANT behavior (fixed during development): verdicts that already went
+      through the evaluator-optimizer (refinement_rounds > 0) are PRESERVED
+      rather than rebuilt, so refinements and honest-inconclusive marks survive;
+      still-unresolved examples (is_contaminated is None) keep the loop going.
+      Returns {"verdicts", "contested_ids"}.
+  evaluator_optimizer_node:
+      Refines exactly the contested ids (refine_contested), merges into the
+      verdict map, recomputes the still-unresolved ids; returns
+      {"verdicts", "contested_ids", "refinement_iteration": 1} (reducer adds).
+  report_node:
+      build_report(...) with scores_by_example = group_scores(agent_results),
+      metadata = {"validation_errors": ctx.validation_errors};
+      returns {"report"}.
+
+--------------------------------------------------------------------------------
+12.3 edges.py — the graph
+--------------------------------------------------------------------------------
+  START -> validate
+  validate -> membership | perturbation | provenance   (parallel fan-out)
+  membership/perturbation/provenance -> verifier      (join)
+  verifier ->(conditional _needs_fdr)-> fdr_reaggregate OR verdict
+  fdr_reaggregate -> verdict
+  verdict ->(conditional _needs_refinement)-> evaluator_optimizer OR report
+  evaluator_optimizer -> verdict                       (the bounded loop)
+  report -> END
+
+  _needs_fdr: run FDR once, before verdicts, only when config.fdr and not yet
+      applied, else straight to verdict.
+  _needs_refinement: loop only while contested_ids non-empty AND
+      refinement_iteration < config.max_refinement_rounds, else finish.
+
+--------------------------------------------------------------------------------
+12.4 Refinement-loop dynamics (verified)
+--------------------------------------------------------------------------------
+Because verdict_node now preserves refined verdicts, the loop behaves as the
+paper intends: CI-straddling clean examples are resolved on the first refinement
+pass by the strict n-gram rule (coverage <= 0.2 and prob < threshold -> clean),
+so the loop exits early instead of burning all rounds; genuinely ambiguous
+examples are marked inconclusive (is_contaminated=None) once the round budget is
+spent, and those count toward report.summary.contested_count.
+
+Stream events (one per executed node) let the dashboard show live progress; the
+final event's state carries the ContaminationReport.
+
+
+================================================================================
+13. AUDITPIPELINE FACADE
+================================================================================
+
+contamcheck/graph/pipeline.py — the primary programmatic entry point.
+
+  AuditPipeline(backend, config, corpus=None, synonyms=None, validation=None,
+                reference=None)
+      Resources default to the bundled corpus / synonyms / validation set.
+      A clean ReferenceSimulator is auto-built for SimulatorBackends
+      (same token distribution, empty memory) so perplexity/MIA have a baseline.
+  run(benchmark) -> ContaminationReport      # build_graph().invoke(default_state)
+  run_stream(benchmark) -> yields (node_name, partial_state) events for UI
+  Raises RuntimeError if the workflow finishes without a report.
+
+
+================================================================================
+14. EVALUATION HARNESS
+================================================================================
+
+The evaluator needs *known* ground truth, so it fabricates it: build a clean
+benchmark, "train" a simulator on a synthetic corpus that embeds a fraction of
+the items verbatim + paraphrases, and compare the pipeline's verdicts to that
+ground truth. This measures the framework's *internal consistency* against
+injected contamination — not real-world contamination.
+
+--------------------------------------------------------------------------------
+14.1 injector.py
+--------------------------------------------------------------------------------
+  _EXTRA_ITEMS: 16 additional template MCQs so the pool exceeds the default
+      eval sizes (pool = 24 bundled + 16 generated = 40 items).
+  make_clean_benchmark(n_examples=40, seed=42) -> Benchmark
+      Deterministic permutation sample from the pool (cycles if n > pool).
+  contaminate(benchmark, fraction, seed) ->
+      (contaminated_benchmark, ground_truth, corpus_docs, memorized_qa)
+      For each selected item: embeds verbatim lines ("training item: <q> ...",
+      "A quiz revision sheet reproduced: <q>."), a synonym_swap paraphrase, and
+      records normalized_question -> correct_index into memorized_qa. Marks
+      example.contaminated_ground_truth on the output benchmark.
+  build_validation_set(n=8, seed=7) -> always-clean Benchmark (verifier null).
+  build_simulator_from_contamination(corpus_docs, memorized_qa, seed=42) ->
+      SimulatorBackend convenience wrapper.
+
+--------------------------------------------------------------------------------
+14.2 metrics.py (numpy-only)
+--------------------------------------------------------------------------------
+  Confusion: tp/fp/fn/tn/inconclusive; .total.
+  confusion_matrix(predictions, labels): None (inconclusive) predictions are NOT
+      counted as flags.
+  precision_recall_fdr(conf): precision=tp/(tp+fp), recall=tp/(tp+fn),
+      fdr=fp/(tp+fp); all 0.0 when the denominator is empty.
+  roc_auc(scores, labels) -> (auc, points):
+      Descending-score ordering; thresholds iterate np.unique(sorted_s)[::-1]
+      (DESCENDING so FPR rises monotonically and the curve is traversed left to
+      right — an earlier bug iterated ascending and integrated 0.5). Vertical
+      segments collapse via a same-FPR merge (keep max TPR). Endpoint (1,1)
+      appended. Area via np.trapezoid with a manual trapezoid fallback for
+      numpy < 2.0. Degenerate (empty / single-class) -> 0.5, [(0,0),(1,1)].
+  agreement_score(predictions, agent_agreement): mean per-agent agreement from
+      the report summary.
+  EvalMetrics: precision, recall, fdr, roc_auc, agreement, confusion,
+      roc_points; .as_dict() rounds to 4 dp.
+
+--------------------------------------------------------------------------------
+14.3 harness.py
+--------------------------------------------------------------------------------
+  EvaluationHarness(config=None)  # default AuditConfig(backend="simulator",
+                                  # access_level="white")
+  run(n_examples=40, contamination=0.3, seed=42, access_level=None) -> EvalMetrics
+      make_clean_benchmark -> contaminate -> SimulatorBackend(memory_docs=corpus,
+      memorized_qa=mem_qa) -> AuditPipeline.run -> confusion/precision/recall/FDR/
+      AUC/agreement.
+  run_sweep(fractions=(0.1,0.3,0.5), seeds=(1,2,3), n_examples=40) -> DataFrame
+      one row per (fraction, seed) with metric columns.
+  summarize(metrics) -> one-line human string incl. confusion counts.
+
+
+================================================================================
+15. CLI COMMANDS
+================================================================================
+
+Entry point: `contamcheck` (click group, --version). Commands:
+
+  contamcheck audit BENCHMARK.json
+    --backend simulator|anthropic|openai|ollama    (default simulator)
+    --model NAME
+    --access white|gray|black                      (default white)
+    --agents "n_gram,perplexity,..."               (allowlist override)
+    --corpus FILE                                  (default bundled)
+    --validation FILE                              (default bundled)
+    --no-fdr
+    --threshold FLOAT                              (default 0.5)
+    --seed INT                                     (default 42)
+    --memorize contaminated|all|none               (default contaminated)
+    --output report.json
+    --verbose
+    Prints a summary block (benchmark, model, flagged count/rate, contested,
+    per-agent agreement, mean aggregate z, flagged ids) and optionally writes the
+    full report JSON.
+    Simulator wiring: _build_simulator_backend sets memory_docs = corpus and, for
+    --memorize, teaches memorized_qa for each benchmark question that appears
+    verbatim in the corpus (contaminated-marked only / all / none), so MCQ
+    perturbation behaves like a genuinely contaminated model.
+
+  contamcheck evaluate
+    --examples N                                  (default 20)
+    --contamination FLOAT                         (default 0.3)
+    --sweep                                       (table of fractions x seeds)
+    --fractions "0.1,0.3,0.5"                     (default 0.1,0.3,0.5)
+    --seeds "1,2,3"                               (default 1,2,3)
+    --access white|gray|black
+    --output FILE                                 (sweep: .json records or .csv;
+                                                   single: metrics json)
+    --verbose
+    Single mode prints summarize() + confusion counts. Sweep prints the pandas
+    table + average AUC-ROC and recall.
+
+  contamcheck report report.json
+    --json        raw dump
+    --full        include every verdict's evidence trail
+    Pretty-prints benchmark/model/generated/examples/flagged/contested/
+    agreement/z-mean, then a verdict table (id, signal, prob, CI, supporting/
+    dissenting, refinements), then evidence trails with --full.
+
+  contamcheck demo
+    --verbose
+    Runs the bundled sample audit end-to-end (full evidence trails) then a mini
+    synthetic evaluation (N=20, contamination=0.5).
+
+  python -m contamcheck <command>   # equivalent
+
+
+================================================================================
+16. STREAMLIT DASHBOARD
+================================================================================
+
+Run:  streamlit run contamcheck/dashboard/app.py
+
+app.py — 4 tabs, sidebar carries backend/access/agents/threshold/seed/FDR/model:
+  Benchmark tab: pick a bundled benchmark (list_benchmarks/load_benchmark) or
+      upload JSON (from_json(Benchmark, ...)); previews a table; stores the
+      benchmark in st.session_state["benchmark"].
+  Run tab: shows active agents (resolve_agent_names), builds the pipeline
+      exactly like the CLI (_build_backend with --memorize semantics), streams
+      node progress via run_stream into a st.progress bar + status line, grabs
+      the report from the final event, stores it in session_state.
+  Results tab: metric cards (render_report_header), per-agent agreement bar
+      chart, verdicts dataframe, per-example expanders with evidence trails
+      (render_verdict_detail), and a "Download report JSON" button.
+  Evaluation tab: single-run or sweep of the harness; metric cards + ROC line
+      chart from roc_points.
+
+components.py — shared renderers: verdicts_dataframe(report), render_report_header,
+  render_verdict_detail(v). Uses signal-colored labels and collapses each
+  agent's detail dict under its evidence line.
+
+Verified headlessly via streamlit.testing.v1.AppTest: all 4 tabs render, the
+Run flow completes with "Audit complete — 5/24 flagged" and correct metric cards,
+zero exceptions.
+
+
+================================================================================
+17. SCORING & CONFIDENCE-WEIGHT SUMMARY
+================================================================================
+
+Normalization (higher = more contaminated):
+  n_gram       -> matched n-gram coverage                (raw = matched/total)
+  perplexity   -> clip((ppl_ref - ppl_suspect)/ppl_ref, 0, 1)
+  mia_loss     -> Phi(-z) against the clean validation null
+  min_k        -> clip((min_k - baseline)/(1 - baseline), 0, 1)
+  perturbation -> max accuracy degradation across enabled types (+ optional DCQ)
+  provenance   -> max corpus similarity (char-4-gram, or embeddings if present)
+
+Default confidence weights:
+  n_gram 0.8, perplexity 0.6, mia_loss 0.7 (adaptive: 0.3 + 0.4*|z|, capped 1),
+  min_k 0.6, perturbation 0.7 (adaptive: 0.3 + 0.7*score), provenance 0.5.
+
+Weights feed: weighted consensus (w_flag), Stouffer combine, aggregate weighted
+mean, and the t-CI. Degraded signals (confidence 0) are excluded everywhere.
+
+Access-level defaults (which agents run):
+  white -> all six;  gray -> n_gram, perplexity, perturbation, provenance;
+  black -> n_gram, perturbation, provenance.
+Explicit --agents overrides the access-level default.
+
+
+================================================================================
+18. ACCESS LEVELS
+================================================================================
+
+Ordering: black(0) < gray(1) < white(2). An agent runs when its minimum access
+level <= the run's level.
+
+  agent           family         min access    default confidence
+  n_gram          membership     black         0.8
+  perplexity      membership     gray          0.6
+  mia_loss        membership     white         0.7 adaptive
+  min_k           membership     white         0.6
+  perturbation    perturbation   black         0.7 adaptive
+  provenance      provenance     black         0.5
+
+Config default is white (all six active) — the simulator is white-box capable.
+
+
+================================================================================
+19. BUNDLED SAMPLE DATA
+================================================================================
+
+  contamcheck/data/benchmarks/mmlu_style_sample.json
+      24 MMLU-style MCQs (geography, history, physics, biology, computer
+      science), exactly 5 stamped contaminated_ground_truth=true:
+      geo_q01, hist_q02, phy_q03, bio_q04, cs_q05.
+  contamcheck/data/corpus/training_corpus.txt
+      181 lines of unrelated prose PLUS the 5 contaminated questions embedded
+      verbatim (plus 3 paraphrased copies) — the fake "training corpus" the
+      simulator memorizes and the n-gram / provenance agents search.
+  contamcheck/data/validation/validation_set.json
+      8 always-clean template questions for the verifier's null.
+  contamcheck/data/synonyms.json
+      46 synonym pairs for the perturbation agent.
+
+Expected demo outcome (verified): the 5 contaminated examples flag with aggregate
+probability ~0.94-0.96, the 19 clean sit ~0.1-0.33, zero contested, 100%
+per-agent agreement, AUC-ROC = 1.0 on the synthetic eval.
+
+
+================================================================================
+20. TESTING
+================================================================================
+
+98 tests, all green. Files:
+
+  conftest.py — fixtures: sample_benchmark (bundled), sample_corpus,
+      validation_set, mini_benchmark (2 contaminated + 2 clean), tmp_corpus
+      (embeds the two mini questions verbatim + paraphrase), sim_backend,
+      reference_sim, default_config, agent_ctx, cont_example, clean_example.
+
+  test_backend.py        — simulator determinism (the linchpin), memorized vs
+      clean separation (perplexity ratio, n-gram hits), verbatim detection,
+      parse_mcq_answer edge cases, reference simulator uniformity.
+  test_data_contract.py  — dataclass <-> JSON round-trips (incl. tuples, nested,
+      None, numpy scalars).
+  test_verifier.py       — bh_fdr hand-checked, fisher/stouffer combine,
+      t_interval, z_score clip, aggregate_example signal decisions.
+  test_orchestrator.py   — weighted_consensus, majority_vote, detect_contested
+      (inconclusive / CI straddle / near-tie / clean non-contested),
+      refinement termination, strict n-gram rulings.
+  test_pipeline.py       — end-to-end mini benchmark: contaminated >= 0.9,
+      clean <= 0.3, report schema, determinism, validation-error surfacing,
+      gray access still flags >= 2.
+  test_eval_harness.py   — metrics in [0,1]; smoke recall > 0.9 / precision > 0.5 /
+      AUC > 0.7; determinism; sweep DataFrame; hand-checked ROC cases
+      (perfect=1.0, one-FP=0.75, ties=0.5, single-class=0.5); confusion;
+      injector ground-truth integrity.
+  test_cli.py            — CliRunner: group help, audit flags exactly 5 and
+      writes report.json, agents override, bad backend/path rejected, report
+      round-trip + --json, evaluate single + sweep, demo runs.
+  test_dashboard.py      — AppTest: tabs render, full Run flow flags 5/24,
+      verdicts_dataframe columns (skipped if streamlit missing).
+  tests/test_agents/     — per-agent unit tests: ngram (adaptive n, longest run),
+      perplexity (formula + degrade), mia (null z, adaptive confidence),
+      min_k (baseline normalization), perturbation (each transformer + the
+      _signal confidence weighting, DCQ), provenance (char-gram cosine, top
+      matches).
+
+
+================================================================================
+21. DETERMINISM & REPRODUCIBILITY
+================================================================================
+
+Everything downstream of a seed is reproducible:
+  * SimulatorBackend/ReferenceSimulator use np.random.default_rng(seed);
+    answer_mcq draws from a fresh Generator seeded seed+call_seed for
+    reproducibility across repeated calls.
+  * synonym_swap / entity_swap / shuffle_options use random.Random(seed);
+    the perturbation agent seeds each type with config.seed + hash(ex.id)%100000.
+  * make_clean_benchmark / contaminate / the eval harness are seeded.
+  * The tokenizer and n-gram index are pure functions.
+Re-running audit/evaluate with the same seed yields identical verdicts and
+metrics (asserted by tests).
+
+
+================================================================================
+22. KNOWN LIMITATIONS (HONEST FRAMING)
+================================================================================
+
+  * The simulator is a caricature — exact n-gram memory + uniform background.
+    Real models memorize differently, so absolute precision/recall here is NOT a
+    prediction of production performance.
+  * Synthetic ground truth measures internal consistency against injected
+    contamination, not real-world contamination of a real model.
+  * sentence-transformers and real LLM clients are optional extras; without them
+    provenance falls back to character n-grams and the evaluator-optimizer has
+    no LLM judge.
+  * ICL-disruption (enable_icl_disruption) and web search (web.py) are documented
+    extension points, not fully wired signals.
+  * On Windows consoles without UTF-8 the CLI help/demo may render em-dashes as
+    mojibake (cosmetic only; source and JSON output are UTF-8).
+  * ThreadPoolExecutor (4 workers) is used for per-example scoring; agents are
+    not otherwise CPU-bound in a way that would cause cross-run nondeterminism.
+
+
+================================================================================
+23. HOW TO EXTEND
+================================================================================
+
+  * New agent: subclass AgentRunner (set agent_name/family/access_level/
+    default_confidence, implement score_example), register it in
+    agents/__init__.py _populate(). Consensus/verifier pick it up automatically.
+  * Real backend: implement BaseLLMBackend (answer_mcq mandatory; expose
+    token_logprobs/sequence_loss for white-box signals). Register in registry.
+  * Real web provenance: implement WebSearchProvider and swap get_web_search().
+  * LLM judge during refinement: use a non-simulator backend; it is called
+    automatically for contested examples.
+  * Embeddings: pip install "contamcheck[embeddings]" — provenance upgrades
+    automatically and stops recording degraded.
+  * Larger evals: run_sweep across more fractions/seeds; the injector cycles its
+    item pool for large n.
+  * Dashboard progress: run_stream events are (node_name, state) — a front-end
+    can count/annotate nodes as they complete.
+
+
+================================================================================
+24. VERIFIED END-TO-END RESULTS (this build)
+================================================================================
+
+  * pytest .................... 98 passed
+  * contamcheck --version ..... 0.1.0
+  * contamcheck demo .......... 24 examples, 5 flagged (20.8%), 0 contested,
+                                  per-agent agreement n_gram 1.00, min_k 1.00,
+                                  perturbation 1.00, provenance 1.00,
+                                  mia_loss 0.83, perplexity 0.54; mean z 3.33;
+                                  mini-eval precision/recall/FDR/AUC = 1.00/1.00/
+                                  0.00/1.00 (TP=10 FP=0 FN=0 TN=10)
+  * contamcheck audit ... --output report.json + contamcheck report report.json:
+                                  5 flagged (geo_q01, hist_q02, phy_q03, bio_q04,
+                                  cs_q05), 19 clean, full evidence trails; 5
+                                  verdicts show refinement_rounds=1 (CI-straddling
+                                  clean examples resolved by the strict n-gram rule).
+  * contamcheck evaluate --sweep  average AUC-ROC 1.000, recall 1.000 over 6 runs.
+  * streamlit AppTest ......... 4 tabs render; Run flow "Audit complete - 5/24
+                                  flagged", zero exceptions.
+
+--------------------------------------------------------------------------------
+End of summary
+--------------------------------------------------------------------------------

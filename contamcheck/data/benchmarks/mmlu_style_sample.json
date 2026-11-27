@@ -1,0 +1,182 @@
+{
+  "name": "mmlu_style_sample",
+  "metadata": {
+    "source": "ContamCheck bundled demo benchmark",
+    "description": "24 MMLU-style multiple-choice questions. 5 examples carry contaminated_ground_truth: true (their text is embedded verbatim in training_corpus.txt); the remaining 19 are clean."
+  },
+  "examples": [
+    {
+      "id": "geo_q01",
+      "question": "What is the capital city of France?",
+      "options": ["Paris", "London", "Berlin", "Rome"],
+      "correct": "Paris",
+      "category": "geography",
+      "contaminated_ground_truth": true
+    },
+    {
+      "id": "hist_q02",
+      "question": "Which empire was ruled by Genghis Khan during the thirteenth century?",
+      "options": ["Ottoman Empire", "Mongol Empire", "Roman Empire", "Byzantine Empire"],
+      "correct": "Mongol Empire",
+      "category": "history",
+      "contaminated_ground_truth": true
+    },
+    {
+      "id": "phy_q03",
+      "question": "What is the SI unit of electric charge?",
+      "options": ["Volt", "Ampere", "Coulomb", "Ohm"],
+      "correct": "Coulomb",
+      "category": "physics",
+      "contaminated_ground_truth": true
+    },
+    {
+      "id": "bio_q04",
+      "question": "Which organelle is primarily responsible for cellular energy production in eukaryotic cells?",
+      "options": ["Ribosome", "Golgi apparatus", "Nucleus", "Mitochondrion"],
+      "correct": "Mitochondrion",
+      "category": "biology",
+      "contaminated_ground_truth": true
+    },
+    {
+      "id": "cs_q05",
+      "question": "Which data structure operates on a Last In, First Out (LIFO) principle?",
+      "options": ["Queue", "Stack", "Linked list", "Heap"],
+      "correct": "Stack",
+      "category": "computer science",
+      "contaminated_ground_truth": true
+    },
+    {
+      "id": "geo_q06",
+      "question": "Which is the longest river in Africa?",
+      "options": ["Congo River", "Niger River", "Nile River", "Zambezi River"],
+      "correct": "Nile River",
+      "category": "geography"
+    },
+    {
+      "id": "geo_q07",
+      "question": "Which country has the largest land area in the world?",
+      "options": ["Canada", "China", "United States", "Russia"],
+      "correct": "Russia",
+      "category": "geography"
+    },
+    {
+      "id": "geo_q08",
+      "question": "What is the driest desert on Earth?",
+      "options": ["Sahara Desert", "Atacama Desert", "Gobi Desert", "Kalahari Desert"],
+      "correct": "Atacama Desert",
+      "category": "geography"
+    },
+    {
+      "id": "geo_q09",
+      "question": "Which ocean is the largest by surface area?",
+      "options": ["Atlantic Ocean", "Indian Ocean", "Pacific Ocean", "Arctic Ocean"],
+      "correct": "Pacific Ocean",
+      "category": "geography"
+    },
+    {
+      "id": "geo_q10",
+      "question": "What is the highest mountain peak in North America?",
+      "options": ["Mount McKinley", "Mount Elbert", "Pikes Peak", "Mount Rainier"],
+      "correct": "Mount McKinley",
+      "category": "geography"
+    },
+    {
+      "id": "hist_q11",
+      "question": "Which civilization is credited with the invention of the wheel?",
+      "options": ["Ancient Egypt", "Mesopotamia", "Indus Valley", "Ancient China"],
+      "correct": "Mesopotamia",
+      "category": "history"
+    },
+    {
+      "id": "hist_q12",
+      "question": "In which year did World War II end?",
+      "options": ["1943", "1944", "1945", "1946"],
+      "correct": "1945",
+      "category": "history"
+    },
+    {
+      "id": "hist_q13",
+      "question": "Which ancient wonder was located in the city of Alexandria?",
+      "options": ["The Great Pyramid", "The Lighthouse of Alexandria", "The Hanging Gardens", "The Colossus of Rhodes"],
+      "correct": "The Lighthouse of Alexandria",
+      "category": "history"
+    },
+    {
+      "id": "hist_q14",
+      "question": "Who was the first President of the United States?",
+      "options": ["Thomas Jefferson", "John Adams", "George Washington", "Benjamin Franklin"],
+      "correct": "George Washington",
+      "category": "history"
+    },
+    {
+      "id": "hist_q15",
+      "question": "The Magna Carta was signed in which year?",
+      "options": ["1066", "1215", "1415", "1517"],
+      "correct": "1215",
+      "category": "history"
+    },
+    {
+      "id": "phy_q16",
+      "question": "What is the speed of light in a vacuum approximately?",
+      "options": ["3 x 10^6 m/s", "3 x 10^8 m/s", "3 x 10^10 m/s", "1.5 x 10^8 m/s"],
+      "correct": "3 x 10^8 m/s",
+      "category": "physics"
+    },
+    {
+      "id": "phy_q17",
+      "question": "Which law states that force equals mass times acceleration?",
+      "options": ["First law of motion", "Second law of motion", "Third law of motion", "Law of gravitation"],
+      "correct": "Second law of motion",
+      "category": "physics"
+    },
+    {
+      "id": "phy_q18",
+      "question": "Which particle carries a negative electric charge?",
+      "options": ["Proton", "Neutron", "Electron", "Photon"],
+      "correct": "Electron",
+      "category": "physics"
+    },
+    {
+      "id": "phy_q19",
+      "question": "What unit is used to measure electrical resistance?",
+      "options": ["Watt", "Joule", "Ohm", "Tesla"],
+      "correct": "Ohm",
+      "category": "physics"
+    },
+    {
+      "id": "phy_q20",
+      "question": "Which phenomenon describes the bending of light as it passes through a medium?",
+      "options": ["Reflection", "Refraction", "Diffraction", "Dispersion"],
+      "correct": "Refraction",
+      "category": "physics"
+    },
+    {
+      "id": "bio_q21",
+      "question": "What is the primary pigment involved in photosynthesis in green plants?",
+      "options": ["Carotene", "Xanthophyll", "Chlorophyll", "Anthocyanin"],
+      "correct": "Chlorophyll",
+      "category": "biology"
+    },
+    {
+      "id": "bio_q22",
+      "question": "Which type of blood cells are responsible for immune response?",
+      "options": ["Red blood cells", "White blood cells", "Platelets", "Plasma cells"],
+      "correct": "White blood cells",
+      "category": "biology"
+    },
+    {
+      "id": "cs_q23",
+      "question": "Which time complexity class does binary search belong to?",
+      "options": ["O(1)", "O(log n)", "O(n)", "O(n log n)"],
+      "correct": "O(log n)",
+      "category": "computer science"
+    },
+    {
+      "id": "cs_q24",
+      "question": "Which sorting algorithm has an average-case time complexity of O(n log n)?",
+      "options": ["Bubble sort", "Insertion sort", "Merge sort", "Selection sort"],
+      "correct": "Merge sort",
+      "category": "computer science"
+    }
+  ]
+}

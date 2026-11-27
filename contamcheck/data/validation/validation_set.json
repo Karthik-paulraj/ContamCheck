@@ -1,0 +1,65 @@
+{
+  "name": "validation_clean_set",
+  "metadata": {
+    "source": "ContamCheck bundled validation set",
+    "description": "8 known-clean template questions. Never contaminated in the corpus; used to calibrate the statistical verifier's null distribution (mean/sigma of clean-agent scores)."
+  },
+  "examples": [
+    {
+      "id": "val_q01",
+      "question": "Which planet is known as the morning star?",
+      "options": ["Mars", "Venus", "Jupiter", "Mercury"],
+      "correct": "Venus",
+      "category": "astronomy"
+    },
+    {
+      "id": "val_q02",
+      "question": "What is the chemical symbol for potassium?",
+      "options": ["P", "K", "Po", "Pt"],
+      "correct": "K",
+      "category": "chemistry"
+    },
+    {
+      "id": "val_q03",
+      "question": "Which country is famous for the invention of pizza?",
+      "options": ["France", "Spain", "Italy", "Greece"],
+      "correct": "Italy",
+      "category": "geography"
+    },
+    {
+      "id": "val_q04",
+      "question": "Which gas do plants absorb from the atmosphere?",
+      "options": ["Oxygen", "Carbon dioxide", "Nitrogen", "Helium"],
+      "correct": "Carbon dioxide",
+      "category": "biology"
+    },
+    {
+      "id": "val_q05",
+      "question": "What is the square root of one hundred forty four?",
+      "options": ["10", "11", "12", "14"],
+      "correct": "12",
+      "category": "mathematics"
+    },
+    {
+      "id": "val_q06",
+      "question": "Which instrument has eighty eight keys?",
+      "options": ["Violin", "Guitar", "Piano", "Flute"],
+      "correct": "Piano",
+      "category": "music"
+    },
+    {
+      "id": "val_q07",
+      "question": "Which programming language is named after a snake?",
+      "options": ["Java", "Ruby", "Python", "Cobra"],
+      "correct": "Python",
+      "category": "computer science"
+    },
+    {
+      "id": "val_q08",
+      "question": "Which ocean surrounds the continent of Antarctica?",
+      "options": ["Atlantic Ocean", "Indian Ocean", "Southern Ocean", "Pacific Ocean"],
+      "correct": "Southern Ocean",
+      "category": "geography"
+    }
+  ]
+}

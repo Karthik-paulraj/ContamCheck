@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# Test / coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Streamlit
+.streamlit/secrets.toml
+
+# Outputs
+report.json
+metrics.json
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+.claude/
+.contamcheck/
+*.pem
+*.key
+
+# Local databases and generated reports
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+report_*.json
+*.log
+
+# OS and archives
+.DS_Store
+Thumbs.db
+*.zip
